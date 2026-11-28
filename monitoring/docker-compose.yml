@@ -1,0 +1,54 @@
+# Stack giám sát chạy trên VM DevStack (controller). Dùng network_mode: host để
+# Prometheus truy cập trực tiếp Keystone/Nova và mạng floating IP 172.24.4.0/24 qua br-ex.
+services:
+  prometheus:
+    image: prom/prometheus:v2.53.2
+    container_name: prometheus
+    network_mode: host
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+      - --web.enable-lifecycle
+    volumes:
+      - ./prometheus/generated/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/rules:/etc/prometheus/rules:ro
+      - prometheus-data:/prometheus
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    container_name: grafana
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/var/lib/grafana/dashboards/openstack-autoscaling.json
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+
+  node-exporter:
+    image: prom/node-exporter:v1.8.2
+    container_name: node-exporter
+    network_mode: host
+    pid: host
+    restart: unless-stopped
+    command: ["--path.rootfs=/host", "--web.listen-address=:9100"]
+    volumes:
+      - /:/host:ro,rslave
+
+  # Load balancer phía trước nhóm VM "web". Autoscaler tự sinh dynamic/upstreams.conf
+  lb:
+    image: nginx:1.27-alpine
+    container_name: lb
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - ./lb/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./lb/dynamic:/etc/nginx/dynamic:ro
+
+volumes:
+  prometheus-data:
+  grafana-data:

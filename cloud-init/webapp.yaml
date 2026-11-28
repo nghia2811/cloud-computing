@@ -1,0 +1,64 @@
+#cloud-config
+# User-data cho các VM trong nhóm autoscale "web".
+# Cài một web app nhỏ (Python stdlib, không cần internet) để JMeter gửi tải vào.
+#   GET /           -> trả về hostname (thấy được cân bằng tải giữa các VM)
+#   GET /work?ms=N  -> đốt CPU trong N ms rồi trả về (tạo tải CPU)
+#   GET /health     -> "ok"
+# Agent giám sát KHÔNG nằm ở đây — nó được Nova vendordata tự động inject.
+write_files:
+  - path: /opt/webapp/app.py
+    permissions: "0755"
+    content: |
+      #!/usr/bin/env python3
+      import json, socket, time
+      from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+      from urllib.parse import urlparse, parse_qs
+
+      HOST = socket.gethostname()
+
+      class Handler(BaseHTTPRequestHandler):
+          def _send(self, code, body, ctype="application/json"):
+              data = body.encode()
+              self.send_response(code)
+              self.send_header("Content-Type", ctype)
+              self.send_header("Content-Length", str(len(data)))
+              self.end_headers()
+              self.wfile.write(data)
+
+          def do_GET(self):
+              url = urlparse(self.path)
+              if url.path == "/health":
+                  return self._send(200, "ok", "text/plain")
+              if url.path == "/work":
+                  try:
+                      ms = max(1, min(int(parse_qs(url.query).get("ms", ["100"])[0]), 5000))
+                  except ValueError:
+                      ms = 100
+                  end, n = time.perf_counter() + ms / 1000.0, 0
+                  while time.perf_counter() < end:
+                      n += 1
+                  return self._send(200, json.dumps({"host": HOST, "work_ms": ms, "iterations": n}))
+              return self._send(200, json.dumps({"host": HOST, "msg": "hello from autoscale group"}))
+
+          def log_message(self, *args):
+              pass
+
+      if __name__ == "__main__":
+          ThreadingHTTPServer(("0.0.0.0", 80), Handler).serve_forever()
+
+  - path: /etc/systemd/system/webapp.service
+    content: |
+      [Unit]
+      Description=Demo CPU-bound web app
+      After=network-online.target
+
+      [Service]
+      ExecStart=/usr/bin/python3 /opt/webapp/app.py
+      Restart=always
+
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  - [systemctl, daemon-reload]
+  - [systemctl, enable, --now, webapp.service]

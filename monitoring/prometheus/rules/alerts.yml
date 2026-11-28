@@ -1,0 +1,29 @@
+groups:
+  - name: autoscaling
+    rules:
+      - record: group:cpu_usage:percent
+        expr: 100 * (1 - avg by (group) (rate(node_cpu_seconds_total{job="openstack-vms",mode="idle",group!=""}[1m])))
+
+      - record: instance:cpu_usage:percent
+        expr: 100 * (1 - avg by (instance_name, group) (rate(node_cpu_seconds_total{job="openstack-vms",mode="idle"}[1m])))
+
+      - alert: GroupHighCPU
+        expr: group:cpu_usage:percent >= 80
+        for: 30s
+        labels: {severity: warning, action: scale_out}
+        annotations:
+          summary: "Nhóm {{ $labels.group }} CPU {{ $value | printf \"%.1f\" }}% >= 80% -> scale out"
+
+      - alert: GroupLowCPU
+        expr: group:cpu_usage:percent <= 20
+        for: 1m
+        labels: {severity: info, action: scale_in}
+        annotations:
+          summary: "Nhóm {{ $labels.group }} CPU {{ $value | printf \"%.1f\" }}% <= 20% -> scale in"
+
+      - alert: VMExporterDown
+        expr: up{job="openstack-vms"} == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "Không thu thập được metrics từ VM {{ $labels.instance_name }}"

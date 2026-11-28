@@ -1,0 +1,7 @@
+loadtest/results/
+monitoring/prometheus/generated/
+monitoring/lb/dynamic/upstreams.conf
+__pycache__/
+*.pyc
+.DS_Store
+jmeter.log

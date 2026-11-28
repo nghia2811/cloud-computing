@@ -1,0 +1,4 @@
+openstacksdk>=3.0
+requests>=2.31
+PyYAML>=6.0
+prometheus_client>=0.20

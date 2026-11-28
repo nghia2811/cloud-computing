@@ -1,0 +1,64 @@
+# Template — monitoring/setup.sh thay ${HOST_IP}, ${ADMIN_PASSWORD} rồi ghi ra generated/prometheus.yml
+global:
+  scrape_interval: 10s
+  evaluation_interval: 10s
+
+rule_files:
+  - /etc/prometheus/rules/*.yml
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["127.0.0.1:9090"]
+
+  # Node exporter của chính máy controller (VM DevStack)
+  - job_name: controller-node
+    static_configs:
+      - targets: ["127.0.0.1:9100"]
+
+  # Metrics của autoscaler (số VM, CPU nhóm, số lần scale)
+  - job_name: autoscaler
+    static_configs:
+      - targets: ["127.0.0.1:9300"]
+
+  # ===== Công việc 2b: tự động phát hiện MỌI máy ảo OpenStack qua Nova API =====
+  # Prometheus định kỳ (30s) gọi Keystone + Nova để lấy danh sách VM, không cần cấu hình tay.
+  - job_name: openstack-vms
+    openstack_sd_configs:
+      - role: instance
+        region: RegionOne
+        identity_endpoint: http://${HOST_IP}/identity/v3
+        username: admin
+        password: ${ADMIN_PASSWORD}
+        domain_name: Default
+        project_name: admin
+        all_tenants: true
+        port: 9100
+        refresh_interval: 30s
+    relabel_configs:
+      # chỉ lấy VM đang ACTIVE
+      - source_labels: [__meta_openstack_instance_status]
+        regex: ACTIVE
+        action: keep
+      # Controller truy cập VM qua floating IP (mạng public 172.24.4.0/24).
+      # Mỗi địa chỉ của VM (IPv6, IP private, floating IP) là 1 target riêng. Tuỳ phiên bản,
+      # Prometheus đưa floating IP vào __meta_openstack_public_ip HOẶC thành một địa chỉ riêng,
+      # nên: ưu tiên public_ip nếu có, sau đó chỉ giữ target có địa chỉ thuộc dải floating IP.
+      - source_labels: [__meta_openstack_public_ip]
+        regex: (.+)
+        target_label: __address__
+        replacement: $1:9100
+      - source_labels: [__address__]
+        regex: '172\.24\.4\.\d+:9100'
+        action: keep
+      - source_labels: [__meta_openstack_instance_name]
+        target_label: instance
+      - source_labels: [__meta_openstack_instance_name]
+        target_label: instance_name
+      - source_labels: [__meta_openstack_instance_id]
+        target_label: instance_id
+      - source_labels: [__meta_openstack_project_id]
+        target_label: project_id
+      # metadata autoscale_group=web -> label group="web"
+      - source_labels: [__meta_openstack_tag_autoscale_group]
+        target_label: group

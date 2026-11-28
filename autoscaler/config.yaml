@@ -1,0 +1,39 @@
+# Cấu hình autoscaler. Đường dẫn tương đối tính từ thư mục chứa file này.
+cloud: devstack                 # tên cloud trong /etc/openstack/clouds.yaml (user demo, project demo)
+prometheus_url: http://127.0.0.1:9090
+metrics_port: 9300
+
+group: web                      # VM có metadata autoscale_group=web
+check_interval: 15              # giây giữa 2 lần đánh giá
+cpu_window: 1m                  # cửa sổ tính rate CPU
+
+min_instances: 1
+max_instances: 3
+
+scale_out:
+  threshold: 80                 # CPU trung bình nhóm >= 80%
+  consecutive: 2                # ... trong 2 lần kiểm tra liên tiếp (~30s)
+  cooldown: 120                 # giây tối thiểu giữa 2 lần scale out
+
+scale_in:
+  threshold: 20                 # CPU trung bình nhóm <= 20%
+  consecutive: 4                # ... trong 4 lần kiểm tra liên tiếp (~60s)
+  cooldown: 180                 # giây tối thiểu kể từ lần scale gần nhất
+
+boot_timeout: 900               # VM chưa gửi metrics sau 15 phút -> coi như boot xong (tránh kẹt)
+auto_floating_ip_all_servers: true   # gắn FIP cho cả VM tạo tay từ Horizon -> tự động được giám sát
+
+server:
+  name_prefix: web
+  image: ubuntu-24.04-minimal
+  flavor: m1.autoscale
+  network: private
+  floating_network: public
+  security_groups: [autoscale-sg]
+  key_name: demo-key
+  user_data_file: ../cloud-init/webapp.yaml
+
+lb:
+  upstream_file: ../monitoring/lb/dynamic/upstreams.conf
+  reload_cmd: docker exec lb nginx -s reload
+  status_url: http://127.0.0.1:8088/lb-status
