@@ -20,6 +20,7 @@ scale_in:
   consecutive: 4                # ... trong 4 lần kiểm tra liên tiếp (~60s)
   cooldown: 180                 # giây tối thiểu kể từ lần scale gần nhất
 
+warmup: 120                     # VM mới vào LB chưa tính vào CPU nhóm trong 120s (instance warmup)
 boot_timeout: 900               # VM chưa gửi metrics sau 15 phút -> coi như boot xong (tránh kẹt)
 auto_floating_ip_all_servers: true   # gắn FIP cho cả VM tạo tay từ Horizon -> tự động được giám sát
 
@@ -37,3 +38,4 @@ lb:
   upstream_file: ../monitoring/lb/dynamic/upstreams.conf
   reload_cmd: docker exec lb nginx -s reload
   status_url: http://127.0.0.1:8088/lb-status
+  health_check_path: /health    # chỉ đưa VM vào LB khi app trả lời 200

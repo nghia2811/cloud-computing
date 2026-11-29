@@ -62,6 +62,9 @@ sudo mkdir -p /root/.ssh && sudo cp ~/.ssh/id_ed25519* /root/.ssh/   # để aut
 echo "== 2a. Nova vendordata =="
 bash "$PROJECT_DIR/infra/update-vendordata.sh"
 
+echo "== QEMU TCG (chỉ khi không có KVM) =="
+bash "$PROJECT_DIR/infra/tune-qemu-tcg.sh"
+
 HOST_IP=$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}')
 cat <<EOF
 

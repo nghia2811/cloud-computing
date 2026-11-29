@@ -1,4 +1,33 @@
-# BTL Điện toán đám mây — IaaS OpenStack + Giám sát Prometheus + Autoscaling
+# Xây dựng đám mây riêng OpenStack tự co giãn cho dịch vụ xác thực người dùng chịu tải đột biến giờ cao điểm
+
+*Bài tập lớn môn Điện toán đám mây*
+
+## Bài toán
+
+Nhiều hệ thống có lượng đăng nhập tăng đột biến trong thời gian ngắn: mở cổng đăng ký học phần,
+flash sale, công bố điểm thi... Dịch vụ xác thực phải **băm mật khẩu** (PBKDF2/bcrypt) cho mỗi lượt
+đăng nhập. Việc này cố ý tốn CPU để chống dò mật khẩu, nên chính dịch vụ xác thực là điểm nghẽn
+khi hàng nghìn người cùng đăng nhập. Cấp sẵn nhiều máy chủ thì lãng phí ngoài giờ cao điểm; cấp ít thì sập khi có tải đột biến.
+
+**Giải pháp:** dựng đám mây riêng IaaS (OpenStack), giám sát tự động mọi máy ảo (Prometheus),
+và **tự động tăng/giảm số máy ảo chạy Auth API** theo ngưỡng CPU thông qua OpenStack API.
+
+**Auth API** (`cloud-init/webapp.yaml`) chạy trong mỗi VM, không lưu trạng thái (stateless), nên co giãn ngang được:
+
+| Endpoint | Mô tả |
+|---|---|
+| `POST /login` `{"username","password"}` | Băm mật khẩu PBKDF2-SHA256, trả về token ký HMAC (200) hoặc 401 |
+| `GET /profile` (header `Authorization: Bearer <token>`) | Thông tin người dùng. Token hợp lệ trên **mọi** VM (khoá ký dùng chung) |
+| `GET /` · `GET /health` | Hostname của VM (để thấy cân bằng tải) · health check |
+
+Tài khoản demo: `sv00001` … `sv05000`, mật khẩu `P@ss-<username>` (ví dụ `sv00001` / `P@ss-sv00001`).
+
+```bash
+curl -X POST http://<IP_VM>:8088/login -H 'Content-Type: application/json' \
+     -d '{"username":"sv00001","password":"P@ss-sv00001"}'
+```
+
+## Thành phần
 
 Hệ thống gồm 3 phần, tương ứng 3 công việc của đề bài:
 
@@ -6,7 +35,7 @@ Hệ thống gồm 3 phần, tương ứng 3 công việc của đề bài:
 |---|---|---|
 | **1. IaaS** (1a VM, 1b mạng ảo ra Internet, 1c GUI + API) | OpenStack DevStack: Nova, Neutron/OVN, Glance, Keystone, Horizon | `infra/`, `scripts/api-demo.sh` |
 | **2. Giám sát** (2a tự cài agent, 2b tự gửi dữ liệu) | Nova vendordata + cloud-init → node_exporter; Prometheus `openstack_sd` + Grafana | `cloud-init/`, `monitoring/` |
-| **3. Tải + Autoscale** (3a theo dõi tải, 3b scale out/in theo ngưỡng) | JMeter → nginx LB → nhóm VM; Autoscaler Python gọi OpenStack API | `loadtest/`, `autoscaler/` |
+| **3. Tải + Autoscale** (3a theo dõi tải, 3b scale out/in theo ngưỡng) | JMeter mô phỏng đợt đăng nhập → nginx LB → nhóm VM Auth API; Autoscaler Python gọi OpenStack API | `loadtest/`, `autoscaler/` |
 
 ## Kiến trúc
 
@@ -23,7 +52,7 @@ Hệ thống gồm 3 phần, tương ứng 3 công việc của đề bài:
      ├── autoscaler (systemd): đọc CPU từ Prometheus ──► Nova/Neutron API (tạo/xoá VM, FIP)
      │                         và cập nhật danh sách backend cho nginx
      └── br-ex 172.24.4.1 ── router1 (SNAT) ── private 10.0.0.0/24
-            ├── web-xxxx (Ubuntu, webapp :80, node_exporter :9100)
+            ├── web-xxxx (Ubuntu, Auth API :80, node_exporter :9100)
             ├── web-yyyy  ...  (1..3 VM, do autoscaler quản lý)
             └── VM bất kỳ tạo từ Horizon cũng được giám sát tự động
 ```
@@ -93,6 +122,9 @@ Chạy thử mà không tạo hay xoá VM thật: `sudo /opt/autoscaler/venv/bin
 | Prometheus không thấy VM | VM phải ACTIVE và có floating IP; xem `Status > Service Discovery`; trong VM: `cat /var/log/monitoring-agent-install.log` |
 | VM boot lỗi trên M1 (CPU model) | Sửa `cpu_models` trong `/etc/nova/nova-cpu.conf` (ví dụ `cortex-a57` hoặc `max`), rồi `sudo systemctl restart devstack@n-cpu` |
 | Đã reboot VM DevStack | `./infra/restore-after-reboot.sh` (lần sau nên dùng `multipass suspend devstack`) |
+| RAM VM DevStack lên ~99% khi có 3 VM, LB trả về 502 | Mỗi VM QEMU-TCG mặc định chiếm ~1.8GB do translation cache. `infra/tune-qemu-tcg.sh` (đã chạy trong post-install) giới hạn còn ~0.6GB/VM; chỉ áp dụng cho VM tạo **sau** khi chạy script |
+| Kết quả JMeter có khoảng trống vài phút | Máy host đã ngủ (`pmset -g log \| grep Sleep`). `run-jmeter.sh` dùng `caffeinate`; nhớ cắm sạc và không gập máy |
+| VM không có mạng ở lần boot đầu (arm64) | Image phải được chuẩn bị bằng `infra/prepare-image.sh` (`net.ifnames=0`) và Nova bật `force_config_drive` |
 | Log DevStack | `/opt/stack/logs/stack.sh.log`, `sudo journalctl -u 'devstack@n-*'` |
 
 Xem thêm: [`docs/DEMO.md`](docs/DEMO.md) (kịch bản demo từng yêu cầu) và [`docs/BAO_CAO_OUTLINE.md`](docs/BAO_CAO_OUTLINE.md) (khung báo cáo và tài liệu tham khảo).

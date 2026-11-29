@@ -61,6 +61,8 @@ class Autoscaler:
         self.last_scale_out = 0.0
         self.last_scale_in = 0.0
         self.last_upstreams = None
+        self.seen_ready = set()   # VM đã từng gửi metrics
+        self.healthy = {}         # instance_id -> thời điểm app trả lời health check lần đầu
 
         self.conn = openstack.connect(cloud=cfg["cloud"])
         srv = cfg["server"]
@@ -86,11 +88,23 @@ class Autoscaler:
         r.raise_for_status()
         return r.json()["data"]["result"]
 
-    def group_cpu(self):
+    def instance_cpu(self):
+        """CPU (%) của từng VM trong nhóm: {instance_id: cpu}."""
         w = self.cfg.get("cpu_window", "1m")
         res = self.prom_query(
-            f'100 * (1 - avg(rate(node_cpu_seconds_total{{job="openstack-vms",mode="idle",group="{self.group}"}}[{w}])))')
-        return float(res[0]["value"][1]) if res else None
+            f'100 * (1 - avg by (instance_id) (rate(node_cpu_seconds_total'
+            f'{{job="openstack-vms",mode="idle",group="{self.group}"}}[{w}])))')
+        return {r["metric"].get("instance_id"): float(r["value"][1]) for r in res}
+
+    def is_healthy(self, ip):
+        """Health check ứng dụng: chỉ đưa VM vào LB khi app thật sự phục vụ được."""
+        path = (self.cfg.get("lb") or {}).get("health_check_path")
+        if not path:
+            return True
+        try:
+            return requests.get(f"http://{ip}{path}", timeout=3).status_code == 200
+        except requests.RequestException:
+            return False
 
     def ready_ids(self):
         res = self.prom_query(f'up{{job="openstack-vms",group="{self.group}"}} == 1')
@@ -157,7 +171,7 @@ class Autoscaler:
         backends = sorted(backends)
         if backends == self.last_upstreams:
             return
-        lines = [f"    server {ip}:80 max_fails=1 fail_timeout=10s;" for ip in backends] \
+        lines = [f"    server {ip}:80 max_fails=3 fail_timeout=5s;" for ip in backends] \
             or ["    server 127.0.0.1:1; # chưa có backend nào sẵn sàng"]
         content = "# Sinh tự động bởi autoscaler - không sửa tay\nupstream webapp {\n    least_conn;\n" \
                   + "\n".join(lines) + "\n}\n"
@@ -204,19 +218,38 @@ class Autoscaler:
         if cfg.get("auto_floating_ip_all_servers"):
             self.ensure_fip_all_servers()
 
-        ready = self.ready_ids()
+        ids = {s.id for s in servers}
+        ready = self.ready_ids()                       # node_exporter đang gửi metrics
+        self.seen_ready = (self.seen_ready | ready) & ids
+        # VM "healthy" = đã gửi metrics VÀ app trả lời health check (giữ nguyên trạng thái đến khi bị xoá)
+        self.healthy = {k: v for k, v in self.healthy.items() if k in ids}
+        for s in servers:
+            if s.id in self.seen_ready and s.id not in self.healthy and fip.get(s.id) and self.is_healthy(fip[s.id]):
+                self.healthy[s.id] = now
+                log.info("VM %s healthy (app trả lời health check) -> đưa vào LB", s.name)
         boot_timeout = cfg.get("boot_timeout", 900)
         booting = [s for s in servers
-                   if s.id not in ready and now - parse_time(s.created_at) < boot_timeout]
-        cpu = self.group_cpu()
+                   if s.id not in self.healthy and now - parse_time(s.created_at) < boot_timeout]
+        # VM đã boot xong nhưng lần scrape này lỗi (thường do quá tải) -> metrics không tin cậy
+        missing = [s for s in servers if s.id in self.seen_ready and s.id not in ready]
+
+        # Instance warmup: VM vừa vào LB chưa được tính vào CPU nhóm trong `warmup` giây
+        # (tránh dao động do VM mới chưa nhận đủ tải / còn tác vụ khởi động)
+        per_vm = self.instance_cpu()
+        warmup = cfg.get("warmup", 120)
+        # Chỉ tính VM đã qua warmup. VM đang boot luôn ~100% CPU (do khởi động, không phải tải) nên
+        # tuyệt đối không tính; chưa có VM nào qua warmup -> chưa ra quyết định (trừ giữ min).
+        considered = [c for i, c in per_vm.items() if i in self.healthy and now - self.healthy[i] >= warmup]
+        cpu = sum(considered) / len(considered) if considered else None
         n = len(servers)
 
         M_INSTANCES.labels(self.group).set(n)
-        M_READY.labels(self.group).set(len(ready))
+        M_READY.labels(self.group).set(len(self.healthy))
         if cpu is not None:
             M_CPU.labels(self.group).set(cpu)
         self.scrape_lb()
-        self.update_lb([fip[s.id] for s in servers if s.id in ready and fip.get(s.id)])
+        # Giữ VM trong LB kể cả khi 1 lần scrape lỗi: rút VM ra sẽ dồn tải vào VM còn lại
+        self.update_lb([fip[s.id] for s in servers if s.id in self.healthy and fip.get(s.id)])
 
         # Tự phục hồi: luôn giữ số VM trong [min, max]
         if n < mn:
@@ -225,7 +258,8 @@ class Autoscaler:
             return self.scale_in(servers[-1], f"số VM {n} > max {mx}")
 
         if cpu is None:
-            log.info("VM=%d (booting=%d) — chưa có dữ liệu CPU từ Prometheus", n, len(booting))
+            log.info("VM=%d healthy=%d booting=%d — chưa có VM nào qua warmup %ds, chưa ra quyết định",
+                     n, len(self.healthy), len(booting), warmup)
             self.out_streak = self.in_streak = 0
             return
 
@@ -236,9 +270,9 @@ class Autoscaler:
         else:
             self.out_streak = self.in_streak = 0
 
-        log.info("CPU nhóm=%5.1f%% | VM=%d ready=%d booting=%d | streak out=%d/%d in=%d/%d",
-                 cpu, n, len(ready), len(booting), self.out_streak, self.out_cfg["consecutive"],
-                 self.in_streak, self.in_cfg["consecutive"])
+        log.info("CPU nhóm=%5.1f%% (%d VM tính) | VM=%d healthy=%d booting=%d missing=%d | streak out=%d/%d in=%d/%d",
+                 cpu, len(considered), n, len(self.healthy), len(booting), len(missing), self.out_streak,
+                 self.out_cfg["consecutive"], self.in_streak, self.in_cfg["consecutive"])
 
         since_last = now - max(self.last_scale_out, self.last_scale_in)
         if self.out_streak >= self.out_cfg["consecutive"]:
@@ -254,6 +288,8 @@ class Autoscaler:
         elif self.in_streak >= self.in_cfg["consecutive"]:
             if n <= mn:
                 log.info("  -> đã ở min %d VM, không scale in", mn)
+            elif missing:
+                log.info("  -> %d VM không gửi được metrics (quá tải?), hoãn scale in", len(missing))
             elif booting:
                 log.info("  -> chờ %d VM mới boot xong", len(booting))
             elif since_last < self.in_cfg["cooldown"]:

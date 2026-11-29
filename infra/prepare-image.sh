@@ -40,6 +40,17 @@ for p in "${DEV}"p*; do
     echo 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT net.ifnames=0"' \
       | sudo tee "$MNT/etc/default/grub.d/99-net-ifnames.cfg" >/dev/null
   fi
+  # "Golden image" cho autoscaling: tắt các tác vụ nền tốn CPU ở lần boot đầu / chạy ngẫu nhiên
+  # (snapd seeding, apt tự cập nhật). Dưới CPU giả lập chúng đẩy CPU VM mới lên ~100% vài phút
+  # -> autoscaler tưởng là tải thật và scale out sai. (mask = symlink unit tới /dev/null)
+  if sudo test -d "$MNT/etc/systemd/system"; then
+    for unit in snapd.service snapd.socket snapd.seeded.service snapd.apparmor.service \
+                unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer \
+                motd-news.timer man-db.timer fwupd-refresh.timer; do
+      sudo ln -sfn /dev/null "$MNT/etc/systemd/system/$unit"
+    done
+    echo "[✓] Đã tắt snapd, unattended-upgrades, apt timers trong image"
+  fi
   sudo umount "$MNT"
 done
 
