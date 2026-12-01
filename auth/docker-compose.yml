@@ -1,0 +1,16 @@
+# Kho dữ liệu dùng chung của Auth API (user, phiên, refresh token, bộ đếm
+# đăng nhập sai, khoá ký JWT). Chạy trên máy DevStack, VM truy cập qua br-ex.
+# Cấu hình (ACL, mật khẩu đã băm) do auth/setup.sh sinh ra ở /etc/auth-api.
+services:
+  auth-store:
+    image: redis:7.2-alpine
+    container_name: auth-store
+    network_mode: host
+    restart: unless-stopped
+    command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
+    volumes:
+      - /etc/auth-api/redis.conf:/usr/local/etc/redis/redis.conf:ro
+      - auth-store-data:/data
+
+volumes:
+  auth-store-data:

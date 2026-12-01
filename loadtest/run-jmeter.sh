@@ -33,4 +33,4 @@ mkdir -p "$OUT"
 ${KEEP_AWAKE[@]+"${KEEP_AWAKE[@]}"} jmeter -j "$OUT/jmeter.log" -n -t "$DIR/auth-peak-load.jmx" "${PROPS[@]}" \
   -l "$OUT/results.jtl" -e -o "$OUT/report"
 echo "[✓] Báo cáo HTML: $OUT/report/index.html"
-# 401 (sai mật khẩu, WRONG_PCT%) được tính là phản hồi hợp lệ; lỗi thật là 5xx / timeout
+# 401 (sai mật khẩu, WRONG_PCT%) và 429 (tài khoản tạm khoá) là phản hồi hợp lệ; lỗi thật là 5xx / timeout

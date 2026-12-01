@@ -1,147 +1,65 @@
 #cloud-config
-# User-data cho các VM trong nhóm autoscale "web": DỊCH VỤ XÁC THỰC NGƯỜI DÙNG (Auth API)
+# User-data cho các VM trong nhóm autoscale "web": DỊCH VỤ XÁC THỰC NGƯỜI DÙNG (Auth API v2)
 # Bài toán: đợt đăng nhập ồ ạt giờ cao điểm (mở cổng đăng ký học phần, flash sale...).
 #
-#   POST /login    {"username": "sv00001", "password": "P@ss-sv00001"}
-#                  -> băm mật khẩu bằng PBKDF2-SHA256 (tốn CPU, chuẩn lưu mật khẩu thực tế)
-#                  -> 200 + token (ký HMAC) | 401 sai mật khẩu
-#   GET  /profile  Header "Authorization: Bearer <token>" -> thông tin user (nhẹ)
-#   GET  /         hostname của VM (thấy được cân bằng tải)
-#   GET  /health   "ok"
-#   GET  /work?ms=N  đốt CPU N ms (giữ lại để kiểm thử thủ công)
+#   POST /login           {"username": "sv00001", "password": "P@ss-sv00001"}
+#                         -> Argon2id -> 200 access_token (JWT EdDSA) + refresh_token
+#                         -> 401 sai thông tin | 429 tài khoản tạm khoá | 503 quá tải
+#   POST /token/refresh   {"refresh_token": "..."} -> cặp token mới (xoay vòng)
+#   POST /logout          Bearer access token -> thu hồi phiên
+#   GET  /profile         Bearer access token -> thông tin người dùng
+#   GET  /.well-known/jwks.json   khoá công khai kiểm tra JWT
+#   GET  /health          readiness (Redis + khoá ký) · GET / hostname của VM
 #
-# Stateless — điều kiện để co giãn ngang:
-#   * Danh sách user được sinh xác định (giống nhau trên mọi VM, như một bản sao chỉ đọc):
-#     sv00001..sv05000, mật khẩu "P@ss-<username>". Hash được tính khi cần rồi cache.
-#   * Token ký HMAC bằng khoá dùng chung -> VM nào cũng xác thực được, không cần session.
-#     VM bị xoá khi scale in không làm mất phiên đăng nhập của ai.
-# Chỉ dùng thư viện chuẩn Python -> không cần cài gì thêm khi VM boot.
+# Mã nguồn: auth/app.py. Autoscaler thay các dòng "@@INCLUDE <file>@@" bằng nội dung file
+# khi tạo VM (đường dẫn tương đối tính từ thư mục chứa file này):
+#   - ../auth/app.py        : ứng dụng
+#   - /etc/auth-api/vm.env  : địa chỉ + mật khẩu Redis, issuer, tham số Argon2 (auth/setup.sh
+#                             sinh ra, KHÔNG nằm trong git)
+# Chỉ dùng Python chuẩn + python3-jwt + python3-cryptography + libargon2 — đều có sẵn trong
+# Ubuntu 24.04 minimal cloud image, nên VM không phải cài thêm gói nào khi boot.
 # Agent giám sát KHÔNG nằm ở đây — nó được Nova vendordata tự động inject.
 write_files:
   - path: /opt/webapp/app.py
     permissions: "0755"
     content: |
-      #!/usr/bin/env python3
-      import base64, hashlib, hmac, json, os, socket, time
-      from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-      from urllib.parse import urlparse, parse_qs
+      @@INCLUDE ../auth/app.py@@
 
-      HOST = socket.gethostname()
-      ITERATIONS = int(os.environ.get("PBKDF2_ITERATIONS", "10000"))
-      TOKEN_SECRET = os.environ.get("TOKEN_SECRET", "demo-shared-secret").encode()
-      TOKEN_TTL = 3600
-      NUM_USERS = 5000
-      _hash_cache = {}   # username -> (salt, hash) — tương đương bảng users chỉ đọc
-
-      def b64(b):
-          return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
-
-      def unb64(s):
-          return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
-
-      def user_record(username):
-          """Bản ghi user (salt, password_hash) như lưu trong DB. None nếu user không tồn tại."""
-          if not (username.startswith("sv") and username[2:].isdigit()
-                  and 1 <= int(username[2:]) <= NUM_USERS):
-              return None
-          if username not in _hash_cache:
-              salt = hashlib.sha256(b"salt:" + username.encode()).digest()[:16]
-              _hash_cache[username] = (salt, hashlib.pbkdf2_hmac(
-                  "sha256", f"P@ss-{username}".encode(), salt, ITERATIONS))
-          return _hash_cache[username]
-
-      def make_token(username):
-          payload = b64(json.dumps({"sub": username, "exp": int(time.time()) + TOKEN_TTL}).encode())
-          sig = b64(hmac.new(TOKEN_SECRET, payload.encode(), hashlib.sha256).digest())
-          return f"{payload}.{sig}"
-
-      def verify_token(token):
-          try:
-              payload, sig = token.split(".")
-              good = b64(hmac.new(TOKEN_SECRET, payload.encode(), hashlib.sha256).digest())
-              if not hmac.compare_digest(sig, good):
-                  return None
-              data = json.loads(unb64(payload))
-              return data if data["exp"] > time.time() else None
-          except Exception:
-              return None
-
-      class Handler(BaseHTTPRequestHandler):
-          protocol_version = "HTTP/1.1"
-
-          def _send(self, code, obj, ctype="application/json; charset=utf-8"):
-              data = (obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False)).encode()
-              self.send_response(code)
-              self.send_header("Content-Type", ctype)
-              self.send_header("Content-Length", str(len(data)))
-              self.send_header("X-Served-By", HOST)
-              self.end_headers()
-              self.wfile.write(data)
-
-          def do_POST(self):
-              if urlparse(self.path).path != "/login":
-                  return self._send(404, {"error": "not found"})
-              try:
-                  body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
-                  username, password = str(body["username"]), str(body["password"])
-              except Exception:
-                  return self._send(400, {"error": "body phải là JSON {username, password}"})
-              t0 = time.perf_counter()
-              rec = user_record(username)
-              salt = rec[0] if rec else b"\0" * 16          # vẫn băm để không lộ user có tồn tại hay không
-              digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, ITERATIONS)
-              ms = round((time.perf_counter() - t0) * 1000)
-              if rec and hmac.compare_digest(digest, rec[1]):
-                  return self._send(200, {"token": make_token(username), "host": HOST, "hash_ms": ms})
-              return self._send(401, {"error": "sai tên đăng nhập hoặc mật khẩu", "host": HOST, "hash_ms": ms})
-
-          def do_GET(self):
-              url = urlparse(self.path)
-              if url.path == "/health":
-                  return self._send(200, "ok", "text/plain")
-              if url.path == "/profile":
-                  auth = self.headers.get("Authorization", "")
-                  data = verify_token(auth[7:]) if auth.startswith("Bearer ") else None
-                  if not data:
-                      return self._send(401, {"error": "token không hợp lệ hoặc hết hạn"})
-                  u = data["sub"]
-                  return self._send(200, {"username": u, "full_name": f"Sinh viên {u[2:]}",
-                                          "student_id": f"2026{u[2:]}", "host": HOST})
-              if url.path == "/work":
-                  try:
-                      ms = max(1, min(int(parse_qs(url.query).get("ms", ["100"])[0]), 5000))
-                  except ValueError:
-                      ms = 100
-                  end = time.perf_counter() + ms / 1000.0
-                  while time.perf_counter() < end:
-                      pass
-                  return self._send(200, {"host": HOST, "work_ms": ms})
-              return self._send(200, {"host": HOST, "service": "auth-api",
-                                      "endpoints": ["POST /login", "GET /profile", "GET /health"]})
-
-          def log_message(self, *args):
-              pass
-
-      class Server(ThreadingHTTPServer):
-          request_queue_size = 128   # mặc định chỉ 5 -> từ chối kết nối khi tải đột biến
-          daemon_threads = True
-
-      if __name__ == "__main__":
-          Server(("0.0.0.0", 80), Handler).serve_forever()
+  - path: /etc/auth-api/auth.env
+    permissions: "0600"
+    content: |
+      @@INCLUDE /etc/auth-api/vm.env@@
 
   - path: /etc/systemd/system/webapp.service
     content: |
       [Unit]
-      Description=Auth API (PBKDF2 login) - autoscale demo
+      Description=Auth API v2 (Argon2id + JWT EdDSA) - autoscale demo
       After=network-online.target
+      Wants=network-online.target
 
       [Service]
-      # 10k vòng ~175ms CPU/lần đăng nhập trên VM giả lập (QEMU-TCG), tương đương chi phí
-      # băm mật khẩu của hệ thống thật trên phần cứng thật (OWASP: 600k vòng PBKDF2-SHA256).
-      Environment=PBKDF2_ITERATIONS=10000
-      Environment=TOKEN_SECRET=demo-shared-secret
-      ExecStart=/usr/bin/python3 /opt/webapp/app.py
+      # Giá trị mặc định; /etc/auth-api/auth.env (đọc sau) ghi đè.
+      Environment=ACCESS_TOKEN_TTL=900
+      Environment=REFRESH_TOKEN_TTL=1800
+      Environment=SESSION_MAX_AGE=28800
+      Environment=MAX_FAILED_LOGINS=5
+      Environment=LOCK_SECONDS=900
+      # 1 vCPU: 2 lượt băm song song là đủ dùng hết CPU; nhiều hơn chỉ tốn thêm RAM (Argon2)
+      Environment=HASH_CONCURRENCY=2
+      Environment=HASH_QUEUE_TIMEOUT=20
+      Environment=TRUSTED_PROXIES=172.24.4.1
+      EnvironmentFile=/etc/auth-api/auth.env
+      ExecStart=/usr/bin/python3 -u /opt/webapp/app.py
       Restart=always
+      RestartSec=3
+      # Hardening systemd: cổng 80 cần CAP_NET_BIND_SERVICE, ngoài ra không cần quyền gì
+      DynamicUser=yes
+      AmbientCapabilities=CAP_NET_BIND_SERVICE
+      CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+      NoNewPrivileges=yes
+      ProtectSystem=strict
+      ProtectHome=yes
+      PrivateTmp=yes
 
       [Install]
       WantedBy=multi-user.target
