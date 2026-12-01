@@ -15,8 +15,10 @@ Vòng lặp mỗi `check_interval` giây:
 Thư viện sử dụng: openstacksdk (Apache-2.0), requests, PyYAML, prometheus_client.
 """
 import argparse
+import base64
 import logging
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -29,6 +31,8 @@ import yaml
 from prometheus_client import Counter, Gauge, start_http_server
 
 GROUP_KEY = "autoscale_group"
+INCLUDE_RE = re.compile(r"^([ \t]*)@@INCLUDE (\S+)@@[ \t]*$", re.M)
+NOVA_USER_DATA_LIMIT = 65535   # byte, sau khi base64
 log = logging.getLogger("autoscaler")
 
 # ---- Metrics của autoscaler -------------------------------------------------
@@ -45,6 +49,32 @@ def parse_time(ts):
         return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
     except Exception:  # noqa: BLE001
         return time.time()
+
+
+def render_user_data(path):
+    """Đọc user-data, thay mỗi dòng "@@INCLUDE <file>@@" bằng nội dung file đó
+    (giữ nguyên thụt lề để nằm trong block YAML). Nhờ vậy mã nguồn app (auth/app.py)
+    chỉ có một bản, và bí mật (/etc/auth-api/vm.env) không phải ghi vào git."""
+    base = os.path.dirname(os.path.abspath(path))
+
+    def include(m):
+        indent, name = m.groups()
+        target = name if os.path.isabs(name) else os.path.join(base, name)
+        try:
+            with open(target, encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        except OSError as e:
+            sys.exit(f"Không đọc được {target} (được include trong {path}): {e}. "
+                     "Đã chạy auth/setup.sh chưa?")
+        return "\n".join(indent + line if line.strip() else "" for line in lines)
+
+    with open(path, encoding="utf-8") as f:
+        text = INCLUDE_RE.sub(include, f.read())
+    yaml.safe_load(text)   # báo lỗi ngay nếu file ghép ra không còn là YAML hợp lệ
+    size = len(base64.b64encode(text.encode()))
+    if size > NOVA_USER_DATA_LIMIT:
+        sys.exit(f"user-data {size} byte (base64) vượt giới hạn {NOVA_USER_DATA_LIMIT} của Nova")
+    return text
 
 
 class Autoscaler:
@@ -70,8 +100,7 @@ class Autoscaler:
         self.image = self.conn.image.find_image(srv["image"], ignore_missing=False)
         self.network = self.conn.network.find_network(srv["network"], ignore_missing=False)
         self.ext_net = self.conn.network.find_network(srv["floating_network"], ignore_missing=False)
-        with open(self.path(srv["user_data_file"]), encoding="utf-8") as f:
-            self.user_data = f.read()
+        self.user_data = render_user_data(self.path(srv["user_data_file"]))
 
         M_THRESH.labels(self.group, "scale_out").set(self.out_cfg["threshold"])
         M_THRESH.labels(self.group, "scale_in").set(self.in_cfg["threshold"])

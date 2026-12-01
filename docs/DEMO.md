@@ -27,12 +27,16 @@ Mẹo: xoá VM ở bước 1a và chỉ ra target biến mất khỏi Prometheus
 
 ## Công việc 3 — Đợt đăng nhập giờ cao điểm + Autoscale
 
-0. Giới thiệu bài toán: Auth API băm mật khẩu PBKDF2, nên mỗi lượt đăng nhập tốn CPU. Gọi thử:
+0. Giới thiệu bài toán: Auth API băm mật khẩu bằng Argon2id (cố ý tốn CPU và RAM), nên mỗi lượt đăng nhập tốn tài nguyên. Gọi thử:
    ```bash
    curl -X POST http://<IP>:8088/login -H 'Content-Type: application/json' \
-        -d '{"username":"sv00001","password":"P@ss-sv00001"}'        # -> token + hash_ms
-   curl http://<IP>:8088/profile -H "Authorization: Bearer <token>"  # -> thông tin sinh viên
+        -d '{"username":"sv00001","password":"P@ss-sv00001"}'   # -> access_token, refresh_token, hash_ms
+   curl http://<IP>:8088/profile -H "Authorization: Bearer <access_token>"   # -> thông tin sinh viên
+   curl http://<IP>:8088/.well-known/jwks.json                            # -> khoá công khai Ed25519
    ```
+   Dán `access_token` vào https://jwt.io để chỉ ra header `alg=EdDSA`, `kid`, `typ=at+jwt` và các claim `iss/aud/exp/sid`.
+   Chống dò mật khẩu: gọi `/login` sai mật khẩu 5 lần cho `sv00002`, lần thứ 6 nhận **429**; mở khoá bằng `sudo authctl unlock sv00002`.
+   Xoay vòng refresh token: gọi `POST /token/refresh` hai lần với **cùng** `refresh_token`; lần 2 bị 401 và cả phiên bị thu hồi.
 1. Trình bày `autoscaler/config.yaml`: min=1, max=3, ngưỡng 80% / 20%.
 2. Trên laptop (**cắm sạc, không gập máy**): `GUI=1 ./loadtest/run-jmeter.sh <IP>` (GUI để thấy rõ) hoặc chạy chế độ CLI.
    Mỗi người dùng ảo: chọn user ngẫu nhiên → `POST /login` → `GET /profile`; 5% nhập sai mật khẩu (401, hợp lệ).
@@ -40,7 +44,7 @@ Mẹo: xoá VM ở bước 1a và chỉ ra target biến mất khỏi Prometheus
 4. **Phút 3+** (giờ cao điểm, 20 người dùng đăng nhập liên tục): CPU nhóm vượt 80%. Log autoscaler hiện `▲ SCALE OUT: tạo VM web-...`.
    Horizon hiện thêm VM; Grafana: "Số VM" tăng lên 2, rồi 3 nếu CPU vẫn cao.
 5. VM mới boot xong → tự cài node_exporter → Prometheus tự phát hiện → autoscaler đưa VM đó vào LB.
-   Gọi `/login` nhiều lần sẽ thấy `host` đổi giữa các VM. Token lấy từ VM này dùng được với `/profile` trên VM khác (stateless).
+   Gọi `/login` nhiều lần sẽ thấy `host` đổi giữa các VM. Token lấy từ VM này dùng được với `/profile` trên VM khác (VM không giữ trạng thái, phiên nằm trong Redis dùng chung).
 6. **Hết giờ cao điểm**: CPU ≤ 20% → `▼ SCALE IN: xoá VM ...`, số VM giảm dần về 1 (min). Người đã đăng nhập không bị mất phiên.
 7. Kết thúc: mở báo cáo HTML của JMeter (`loadtest/results/<time>/report/index.html`) và chụp màn hình Grafana cho cả quá trình.
 
@@ -48,7 +52,8 @@ Mẹo: xoá VM ở bước 1a và chỉ ra target biến mất khỏi Prometheus
 
 - [ ] Horizon: danh sách Instances, Network Topology
 - [ ] Terminal: curl ra Internet từ trong VM
-- [ ] Gọi `/login` và `/profile` thành công qua load balancer
+- [ ] Gọi `/login` và `/profile` thành công qua load balancer; JWT giải mã trên jwt.io (header EdDSA)
+- [ ] Khoá tài khoản sau 5 lần sai (429) và kết quả `sudo authctl status`
 - [ ] Kết quả `api-demo.sh`
 - [ ] Prometheus Targets (job openstack-vms) và Service Discovery
 - [ ] Log cài agent trong VM

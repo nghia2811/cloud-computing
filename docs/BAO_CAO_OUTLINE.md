@@ -7,7 +7,7 @@
 
 ## 1. Mô tả bài toán (≈1-1.5 trang)
 - Bối cảnh: đợt đăng nhập ồ ạt giờ cao điểm (mở cổng đăng ký học phần, flash sale, công bố điểm).
-  Đăng nhập phải băm mật khẩu (PBKDF2/bcrypt), một việc cố ý tốn CPU, nên dịch vụ xác thực là điểm nghẽn.
+  Đăng nhập phải băm mật khẩu bằng Argon2id, một việc cố ý tốn CPU và RAM, nên dịch vụ xác thực là điểm nghẽn.
 - Vấn đề: cấp cố định nhiều máy thì lãng phí ngoài giờ cao điểm, cấp ít thì quá tải. Cần co giãn tự động.
 - Ánh xạ sang yêu cầu đề bài: 3 công việc và các yêu cầu 1a-1c, 2a-2b, 3a-3b.
 - Môi trường: cấu hình laptop, hệ điều hành, giới hạn (ví dụ: Apple Silicon không có nested virtualization nên phải dùng QEMU/TCG).
@@ -31,10 +31,16 @@
 - Grafana: các panel chính, recording rules và alert rules.
 
 ### 2.4 Công việc 3 — Tải và autoscaling
-- Auth API trong VM: `POST /login` (PBKDF2-SHA256), `GET /profile` (token ký HMAC).
-  Thiết kế **stateless** để co giãn ngang: user sinh xác định giống nhau trên mọi VM, token xác thực được ở mọi VM,
-  scale in không làm mất phiên. Giải thích việc chọn số vòng PBKDF2 (10k vòng trên VM giả lập ≈ chi phí 600k vòng
-  theo khuyến nghị OWASP trên phần cứng thật, khoảng 150-200ms CPU mỗi lượt).
+- Auth API v2 trong VM: `POST /login` (Argon2id), `POST /token/refresh`, `POST /logout`, `GET /profile`,
+  `GET /.well-known/jwks.json`. Bảng so sánh bản cũ (PBKDF2 + token HMAC tự chế) với bản mới (xem README, mục
+  *Thiết kế xác thực*), sơ đồ trình tự đăng nhập / refresh / logout.
+  * Argon2id (RFC 9106) memory-hard, chuỗi PHC, băm lại khi đăng nhập để chuyển dần từ PBKDF2.
+  * JWT ký Ed25519 (RFC 7519/8037/9068), `kid` + JWKS, xoay khoá; access 15 phút, refresh token xoay vòng
+    và phát hiện dùng lại (RFC 9700).
+  * Khoá tạm sau 5 lần sai, kiểm tra trước khi băm; user không tồn tại xử lý như user thật.
+  * VM không giữ trạng thái; Redis dùng chung (ACL quyền tối thiểu) lưu user, phiên, bộ đếm, khoá ký.
+  * Tham số Argon2id: OWASP trên phần cứng thật; hồ sơ lab m=7 MiB, t=1 dưới QEMU-TCG (giải thích bằng số đo
+    `--benchmark`). Giới hạn số lượt băm đồng thời và trả 503 khi quá tải.
 - Load balancer nginx với danh sách backend động (autoscaler cập nhật).
 - Kịch bản JMeter: ngoài giờ cao điểm → giờ cao điểm → ngoài giờ cao điểm. Mỗi người dùng ảo đăng nhập rồi xem profile,
   5% sai mật khẩu (bảng tham số).
@@ -49,10 +55,11 @@
 
 ### 2.5 Đánh giá và hạn chế
 - Thời gian boot VM dưới TCG (~4 phút) dài hơn thời gian bắt đầu của một đợt tải đột biến, nên cần scale sớm hoặc giữ VM dự phòng.
-- Một node duy nhất; chỉ scale theo CPU; user giả lập (chưa có CSDL dùng chung, có thể thay bằng DB/Redis tập trung).
+- Một node duy nhất; chỉ scale theo CPU; Redis một bản (điểm lỗi đơn, chưa có Sentinel/Cluster); chưa có MFA và TLS ở LB.
 - Các vấn đề thực tế đã gặp và cách xử lý: cloud-init trên arm64 (config drive), đổi tên card mạng (net.ifnames=0),
   QEMU-TCG tốn RAM (giới hạn tb-size), máy host ngủ khi test (caffeinate).
-- Hướng phát triển: Heat AutoScalingGroup + Aodh, Octavia LBaaS, scale theo nhiều chỉ số, Prometheus Alertmanager webhook.
+- Hướng phát triển: Heat AutoScalingGroup + Aodh, Octavia LBaaS, scale theo nhiều chỉ số, Prometheus Alertmanager webhook;
+  MFA (TOTP/WebAuthn passkey), TLS + HSTS ở LB, khoá ký trong Barbican/Vault, Redis Sentinel.
 
 ## 3. Phân chia công việc (≈0.5 trang)
 
@@ -67,7 +74,7 @@
 - Yêu cầu phần cứng/phần mềm; các bước theo README (mô tả lệnh, không dán code); bảng URL/tài khoản; xử lý sự cố.
 
 ## 5. Tài liệu và mã nguồn tham khảo
-Mã nguồn **do nhóm tự viết**: `infra/*.sh`, `cloud-init/*`, `monitoring/*` (cấu hình), `autoscaler/autoscaler.py`, `loadtest/auth-peak-load.jmx`, `cloud-init/webapp.yaml` (Auth API), `scripts/api-demo.sh`.
+Mã nguồn **do nhóm tự viết**: `infra/*.sh`, `cloud-init/*`, `monitoring/*` (cấu hình), `autoscaler/autoscaler.py`, `loadtest/auth-peak-load.jmx`, `auth/app.py` (Auth API), `auth/authctl.py`, `auth/setup.sh`, `scripts/api-demo.sh`.
 
 Phần mềm và thư viện **sử dụng lại** (ghi rõ chức năng trong hệ thống):
 1. OpenStack DevStack — script cài OpenStack all-in-one. https://opendev.org/openstack/devstack · https://docs.openstack.org/devstack/latest/
@@ -81,8 +88,13 @@ Phần mềm và thư viện **sử dụng lại** (ghi rõ chức năng trong h
 9. prometheus_client (Python) — xuất metrics của autoscaler. https://github.com/prometheus/client_python
 10. requests, PyYAML — gọi HTTP API của Prometheus và đọc cấu hình.
 11. Apache JMeter — mô phỏng tải. https://jmeter.apache.org/usermanual/
-12. Python hashlib (PBKDF2-HMAC), hmac — băm mật khẩu và ký token trong Auth API. https://docs.python.org/3/library/hashlib.html
-    OWASP Password Storage Cheat Sheet — căn cứ chọn PBKDF2 và số vòng. https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html
+12. libargon2 (cài đặt tham chiếu Argon2) và RFC 9106 — băm mật khẩu Argon2id trong Auth API. https://github.com/P-H-C/phc-winner-argon2 · https://www.rfc-editor.org/rfc/rfc9106
+    argon2-cffi — băm mật khẩu khi sinh dữ liệu (authctl). https://argon2-cffi.readthedocs.io/
+    OWASP Password Storage Cheat Sheet — căn cứ chọn Argon2id và tham số. https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html
+    OWASP Authentication Cheat Sheet — khoá tài khoản, thông báo lỗi chung. https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html
+    PyJWT và cryptography — ký/kiểm tra JWT EdDSA (Ed25519). https://pyjwt.readthedocs.io/ · https://cryptography.io/
+    RFC 7519 (JWT), RFC 8037 (EdDSA trong JOSE), RFC 7517 (JWK), RFC 9068 (JWT access token), RFC 9700 (OAuth 2.0 Security BCP).
+    Redis (ACL, GETDEL) — kho dữ liệu xác thực dùng chung. https://redis.io/docs/latest/operate/oss_and_stack/management/security/acl/
 13. nginx — load balancer, `stub_status`. https://nginx.org/en/docs/http/ngx_http_upstream_module.html
 14. Multipass — tạo VM Ubuntu trên laptop. https://multipass.run/docs
 15. Docker và Docker Compose. https://docs.docker.com/

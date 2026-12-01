@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
   Kich ban tai: DOT DANG NHAP GIO CAO DIEM vao Auth API (Apache JMeter 5.6.x)
-  Moi vong lap cua 1 nguoi dung ao: chon user ngau nhien -> POST /login -> (neu thanh cong) GET /profile
+  Moi vong lap cua 1 nguoi dung ao: chon user ngau nhien -> POST /login (Argon2id) -> (neu thanh cong) GET /profile (JWT EdDSA)
   Dong thoi gian mac dinh (TOTAL_DURATION=1200s):
     0s    : Phase A - tai nen (BASE_THREADS nguoi dung, nghi BASE_THINK_MS)    -> CPU thap
     180s  : Phase B - gio cao diem (PEAK_THREADS nguoi dung dang nhap lien tuc) -> CPU >= 80% -> scale out
@@ -92,9 +92,9 @@ vars.put('PASS', rnd.nextInt(100) &lt; wrongPct ? 'wrong-password' : 'P@ss-' + u
 vars.remove('TOKEN')</stringProp>
           </JSR223PreProcessor>
           <hashTree/>
-          <ResponseAssertion guiclass="AssertionGui" testclass="ResponseAssertion" testname="200 (dung) hoac 401 (sai mat khau) la hop le">
+          <ResponseAssertion guiclass="AssertionGui" testclass="ResponseAssertion" testname="200 (dung), 401 (sai mat khau), 429 (tai khoan tam khoa) la hop le">
             <collectionProp name="Asserion.test_strings">
-              <stringProp name="1">200|401</stringProp>
+              <stringProp name="1">200|401|429</stringProp>
             </collectionProp>
             <stringProp name="Assertion.custom_message"></stringProp>
             <stringProp name="Assertion.test_field">Assertion.response_code</stringProp>
@@ -104,7 +104,7 @@ vars.remove('TOKEN')</stringProp>
           <hashTree/>
           <JSONPostProcessor guiclass="JSONPostProcessorGui" testclass="JSONPostProcessor" testname="Lay token">
             <stringProp name="JSONPostProcessor.referenceNames">TOKEN</stringProp>
-            <stringProp name="JSONPostProcessor.jsonPathExprs">$.token</stringProp>
+            <stringProp name="JSONPostProcessor.jsonPathExprs">$.access_token</stringProp>
             <stringProp name="JSONPostProcessor.match_numbers">1</stringProp>
             <stringProp name="JSONPostProcessor.defaultValues">NONE</stringProp>
           </JSONPostProcessor>
@@ -186,9 +186,9 @@ vars.put('PASS', rnd.nextInt(100) &lt; wrongPct ? 'wrong-password' : 'P@ss-' + u
 vars.remove('TOKEN')</stringProp>
           </JSR223PreProcessor>
           <hashTree/>
-          <ResponseAssertion guiclass="AssertionGui" testclass="ResponseAssertion" testname="200 (dung) hoac 401 (sai mat khau) la hop le">
+          <ResponseAssertion guiclass="AssertionGui" testclass="ResponseAssertion" testname="200 (dung), 401 (sai mat khau), 429 (tai khoan tam khoa) la hop le">
             <collectionProp name="Asserion.test_strings">
-              <stringProp name="1">200|401</stringProp>
+              <stringProp name="1">200|401|429</stringProp>
             </collectionProp>
             <stringProp name="Assertion.custom_message"></stringProp>
             <stringProp name="Assertion.test_field">Assertion.response_code</stringProp>
@@ -198,7 +198,7 @@ vars.remove('TOKEN')</stringProp>
           <hashTree/>
           <JSONPostProcessor guiclass="JSONPostProcessorGui" testclass="JSONPostProcessor" testname="Lay token">
             <stringProp name="JSONPostProcessor.referenceNames">TOKEN</stringProp>
-            <stringProp name="JSONPostProcessor.jsonPathExprs">$.token</stringProp>
+            <stringProp name="JSONPostProcessor.jsonPathExprs">$.access_token</stringProp>
             <stringProp name="JSONPostProcessor.match_numbers">1</stringProp>
             <stringProp name="JSONPostProcessor.defaultValues">NONE</stringProp>
           </JSONPostProcessor>
